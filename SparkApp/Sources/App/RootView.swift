@@ -54,7 +54,7 @@ struct RootView: View {
                 model.timezoneUpdateError = nil
             }
         } message: { failure in
-            Text("\(failure.message)\n\nSpark is still using \(failure.prompt.acknowledgedTimezone).")
+            Text("\(failure.message)\n\nWe couldn't confirm the change. Check Profile for the timezone Spark is using.")
         }
         .onOpenURL(perform: handle(url:))
         .environment(\.openURL, OpenURLAction { url in

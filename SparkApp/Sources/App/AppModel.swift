@@ -108,7 +108,12 @@ final class AppModel {
     private var foregroundIndexTask: Task<Void, Never>?
     private var isSigningOut = false
     private var deviceRegistrationTokenInFlight: String?
-    private var isCheckingTimezone = false
+    /// Bumped whenever a timezone result stops being trustworthy: an
+    /// acknowledgement starts or finishes, or the session ends. A request
+    /// applies its result only if the epoch is unchanged since it started.
+    private var timezoneEpoch = 0
+    /// The epoch of the check in flight, so a new session can start its own.
+    private var timezoneCheckEpoch: Int?
     private var timezoneObserver: NSObjectProtocol?
     private static let rejectedTimezonePairKey = "spark.timezone.rejectedPair"
     private let purgeDataStore: @MainActor (ModelContainer) throws -> Void
@@ -406,12 +411,17 @@ final class AppModel {
     /// the user when they differ, unless they already declined this exact pair.
     /// `forcePrompt` ignores an earlier decline (Profile → Reconsider).
     func checkForTimezoneChange(forcePrompt: Bool = false) async {
-        guard session == .loggedIn, !isSigningOut, !isCheckingTimezone else { return }
-        isCheckingTimezone = true
-        defer { isCheckingTimezone = false }
+        guard session == .loggedIn, !isSigningOut, timezoneCheckEpoch != timezoneEpoch else { return }
+        let epoch = timezoneEpoch
+        timezoneCheckEpoch = epoch
+        defer {
+            if timezoneCheckEpoch == epoch { timezoneCheckEpoch = nil }
+        }
 
         do {
             let state = try await apiClient.request(CheckInsEndpoint.timezone())
+            // An acknowledgement or sign-out happened while this was in flight.
+            guard epoch == timezoneEpoch else { return }
             timezoneState = state
             let deviceTimezone = TimeZone.autoupdatingCurrent.identifier
             let rejectedKey = forcePrompt
@@ -449,6 +459,9 @@ final class AppModel {
     func acceptTimezoneChange(_ prompt: TimezoneChangePrompt) async {
         timezonePrompt = nil
         timezoneUpdateError = nil
+        // Checks that started before this are now stale.
+        timezoneEpoch += 1
+        let epoch = timezoneEpoch
 
         do {
             let state = try await apiClient.request(
@@ -458,13 +471,19 @@ final class AppModel {
                     deviceID: UserDefaults.sparkAppGroup.string(forKey: "spark.apnsDeviceId")
                 )
             )
+            // The session ended while the request was in flight.
+            guard epoch == timezoneEpoch else { return }
             timezoneState = state
+            // Checks begun while the POST was in flight carry the old state.
+            timezoneEpoch += 1
             UserDefaults.sparkAppGroup.removeObject(forKey: Self.rejectedTimezonePairKey)
             await etagCache.clearAll()
             timezoneRefreshRevision += 1
             WidgetCenter.shared.reloadAllTimelines()
         } catch {
             SparkObservability.captureHandled(error)
+            guard epoch == timezoneEpoch else { return }
+            timezoneEpoch += 1
             timezoneUpdateError = TimezoneUpdateError(
                 prompt: prompt,
                 message: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
@@ -618,6 +637,7 @@ final class AppModel {
         #endif
         profile = nil
         pendingRoute = nil
+        timezoneEpoch += 1
         timezoneState = nil
         timezonePrompt = nil
         timezoneUpdateError = nil
