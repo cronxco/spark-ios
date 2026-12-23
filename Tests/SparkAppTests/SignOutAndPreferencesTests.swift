@@ -444,3 +444,112 @@ private actor ResponseGate {
         for waiter in pending { waiter.resume() }
     }
 }
+
+// Timezone acknowledgement ordering (CRX-724). Lives in this suite so it is
+// serialised with the other tests that sign out and clear App Group defaults.
+extension SignOutAndPreferencesTests {
+    /// Holds a response back until the test lets it go, and tells the test
+    /// when the request has arrived.
+    private actor TimezoneGate {
+        private var release: CheckedContinuation<Void, Never>?
+        private var entered: CheckedContinuation<Void, Never>?
+        private var hasEntered = false
+        private var isOpen = false
+
+        func hold() async {
+            hasEntered = true
+            entered?.resume()
+            entered = nil
+            if isOpen { return }
+            await withCheckedContinuation { release = $0 }
+        }
+
+        func waitUntilEntered() async {
+            if hasEntered { return }
+            await withCheckedContinuation { entered = $0 }
+        }
+
+        func open() {
+            isOpen = true
+            release?.resume()
+            release = nil
+        }
+    }
+
+    nonisolated private static func timezoneBody(_ timezone: String) -> Data {
+        Data(#"{"timezone":"\#(timezone)","source":"test"}"#.utf8)
+    }
+
+    private func makeSignedInModel() async throws -> AppModel {
+        let tokenStore = makeTokenStore()
+        try await tokenStore.store(access: "user", refresh: "refresh", expiresIn: 3_600)
+        let model = AppModel(
+            container: try SparkDataStore.makeInMemoryContainer(),
+            environment: environment,
+            session: makeSession(),
+            tokenStore: tokenStore,
+            purgeSpotlight: {}
+        )
+        model.session = .loggedIn
+        return model
+    }
+
+    @Test("a check that finishes after an acknowledgement does not restore the old timezone")
+    func lateTimezoneGetDoesNotOverwriteAcknowledgement() async throws {
+        UserDefaults.sparkAppGroup.removeObject(forKey: "spark.timezone.rejectedPair")
+        let device = TimeZone.autoupdatingCurrent.identifier
+        let old = device == "Pacific/Auckland" ? "Europe/London" : "Pacific/Auckland"
+        let gate = TimezoneGate()
+        let model = try await makeSignedInModel()
+
+        await AppStubURLProtocol.set(host: Self.host) { request in
+            if request.httpMethod == "GET" {
+                await gate.hold()
+                return (Self.timezoneBody(old), 200, [:])
+            }
+            return (Self.timezoneBody(device), 200, [:])
+        }
+
+        let check = Task { await model.checkForTimezoneChange() }
+        await gate.waitUntilEntered()
+
+        await model.acceptTimezoneChange(
+            TimezoneChangePrompt(acknowledgedTimezone: old, deviceTimezone: device)
+        )
+        #expect(model.timezoneState?.timezone == device)
+
+        await gate.open()
+        await check.value
+
+        #expect(model.timezoneState?.timezone == device)
+        #expect(model.timezonePrompt == nil)
+    }
+
+    @Test("a check that finishes after sign-out writes nothing")
+    func lateTimezoneGetAfterSignOutIsDiscarded() async throws {
+        UserDefaults.sparkAppGroup.removeObject(forKey: "spark.timezone.rejectedPair")
+        let device = TimeZone.autoupdatingCurrent.identifier
+        let old = device == "Pacific/Auckland" ? "Europe/London" : "Pacific/Auckland"
+        let gate = TimezoneGate()
+        let model = try await makeSignedInModel()
+
+        await AppStubURLProtocol.set(host: Self.host) { request in
+            if request.httpMethod == "GET" {
+                await gate.hold()
+                return (Self.timezoneBody(old), 200, [:])
+            }
+            return (Data(), 204, [:])
+        }
+
+        let check = Task { await model.checkForTimezoneChange() }
+        await gate.waitUntilEntered()
+
+        await model.signOut()
+
+        await gate.open()
+        await check.value
+
+        #expect(model.timezoneState == nil)
+        #expect(model.timezonePrompt == nil)
+    }
+}

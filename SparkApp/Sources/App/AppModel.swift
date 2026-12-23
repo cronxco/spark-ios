@@ -474,8 +474,19 @@ final class AppModel {
             // The session ended while the request was in flight.
             guard epoch == timezoneEpoch else { return }
             timezoneState = state
-            // Checks begun while the POST was in flight carry the old state.
+            // Checks begun while the POST was in flight carry the old state,
+            // so drop their prompt and re-evaluate against the device now:
+            // the device may have changed again while the POST was pending.
             timezoneEpoch += 1
+            let deviceTimezone = TimeZone.autoupdatingCurrent.identifier
+            timezonePrompt = TimezoneChangePolicy.shouldPrompt(
+                acknowledgedTimezone: state.timezone,
+                deviceTimezone: deviceTimezone,
+                rejectedKey: nil
+            ) ? TimezoneChangePrompt(
+                acknowledgedTimezone: state.timezone,
+                deviceTimezone: deviceTimezone
+            ) : nil
             UserDefaults.sparkAppGroup.removeObject(forKey: Self.rejectedTimezonePairKey)
             await etagCache.clearAll()
             timezoneRefreshRevision += 1
