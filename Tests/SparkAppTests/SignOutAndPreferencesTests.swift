@@ -445,3 +445,95 @@ private actor ResponseGate {
     }
 }
 
+// Timezone acknowledgement ordering (CRX-724). Lives in this suite so it is
+// serialised with the other tests that sign out and clear App Group defaults.
+extension SignOutAndPreferencesTests {
+    nonisolated private static func timezoneBody(_ timezone: String) -> Data {
+        Data(#"{"timezone":"\#(timezone)","source":"test"}"#.utf8)
+    }
+
+    private func makeSignedInModel() async throws -> AppModel {
+        let tokenStore = makeTokenStore()
+        try await tokenStore.store(access: "user", refresh: "refresh", expiresIn: 3_600)
+        let model = AppModel(
+            container: try SparkDataStore.makeInMemoryContainer(),
+            environment: environment,
+            session: makeSession(),
+            tokenStore: tokenStore,
+            purgeSpotlight: {}
+        )
+        model.session = .loggedIn
+        return model
+    }
+
+    /// Waits, bounded, until the stub has seen the timezone GET, so the test
+    /// knows the check is in flight before it acts.
+    private func waitForTimezoneGet() async -> Bool {
+        for _ in 0..<100 {
+            let seen = await AppStubURLProtocol.recorded(host: Self.host).contains {
+                $0.httpMethod == "GET" && $0.url?.path.hasSuffix("/check-ins/timezone") == true
+            }
+            if seen { return true }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return false
+    }
+
+    @Test("a check that finishes after an acknowledgement does not restore the old timezone")
+    func lateTimezoneGetDoesNotOverwriteAcknowledgement() async throws {
+        UserDefaults.sparkAppGroup.removeObject(forKey: "spark.timezone.rejectedPair")
+        let device = TimeZone.autoupdatingCurrent.identifier
+        let old = device == "Pacific/Auckland" ? "Europe/London" : "Pacific/Auckland"
+        let model = try await makeSignedInModel()
+
+        // The GET answers late, with the pre-acknowledgement timezone.
+        await AppStubURLProtocol.set(host: Self.host) { request in
+            if request.httpMethod == "GET", request.url?.path.hasSuffix("/check-ins/timezone") == true {
+                try? await Task.sleep(for: .seconds(1))
+                return (Self.timezoneBody(old), 200, [:])
+            }
+            return (Self.timezoneBody(device), 200, [:])
+        }
+
+        let check = Task { await model.checkForTimezoneChange() }
+        let inFlight = await waitForTimezoneGet()
+        #expect(inFlight)
+
+        await model.acceptTimezoneChange(
+            TimezoneChangePrompt(acknowledgedTimezone: old, deviceTimezone: device)
+        )
+        #expect(model.timezoneState?.timezone == device)
+
+        await check.value
+
+        #expect(model.timezoneState?.timezone == device)
+        #expect(model.timezonePrompt == nil)
+    }
+
+    @Test("a check that finishes after sign-out writes nothing")
+    func lateTimezoneGetAfterSignOutIsDiscarded() async throws {
+        UserDefaults.sparkAppGroup.removeObject(forKey: "spark.timezone.rejectedPair")
+        let device = TimeZone.autoupdatingCurrent.identifier
+        let old = device == "Pacific/Auckland" ? "Europe/London" : "Pacific/Auckland"
+        let model = try await makeSignedInModel()
+
+        await AppStubURLProtocol.set(host: Self.host) { request in
+            if request.httpMethod == "GET", request.url?.path.hasSuffix("/check-ins/timezone") == true {
+                try? await Task.sleep(for: .seconds(1))
+                return (Self.timezoneBody(old), 200, [:])
+            }
+            return (Data(), 204, [:])
+        }
+
+        let check = Task { await model.checkForTimezoneChange() }
+        let inFlight = await waitForTimezoneGet()
+        #expect(inFlight)
+
+        await model.signOut()
+
+        await check.value
+
+        #expect(model.timezoneState == nil)
+        #expect(model.timezonePrompt == nil)
+    }
+}
