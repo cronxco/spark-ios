@@ -452,21 +452,23 @@ extension SignOutAndPreferencesTests {
     /// when the request has arrived.
     private actor TimezoneGate {
         private var release: CheckedContinuation<Void, Never>?
-        private var entered: CheckedContinuation<Void, Never>?
         private var hasEntered = false
         private var isOpen = false
 
         func hold() async {
             hasEntered = true
-            entered?.resume()
-            entered = nil
             if isOpen { return }
             await withCheckedContinuation { release = $0 }
         }
 
-        func waitUntilEntered() async {
-            if hasEntered { return }
-            await withCheckedContinuation { entered = $0 }
+        /// Polls instead of suspending, so a request that never arrives fails
+        /// the test rather than hanging the run.
+        func waitUntilEntered() async -> Bool {
+            for _ in 0..<100 {
+                if hasEntered { return true }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            return hasEntered
         }
 
         func open() {
@@ -494,7 +496,7 @@ extension SignOutAndPreferencesTests {
         return model
     }
 
-    @Test("a check that finishes after an acknowledgement does not restore the old timezone")
+    @Test("a check that finishes after an acknowledgement does not restore the old timezone", .timeLimit(.minutes(1)))
     func lateTimezoneGetDoesNotOverwriteAcknowledgement() async throws {
         UserDefaults.sparkAppGroup.removeObject(forKey: "spark.timezone.rejectedPair")
         let device = TimeZone.autoupdatingCurrent.identifier
@@ -511,7 +513,8 @@ extension SignOutAndPreferencesTests {
         }
 
         let check = Task { await model.checkForTimezoneChange() }
-        await gate.waitUntilEntered()
+        let entered = await gate.waitUntilEntered()
+        #expect(entered)
 
         await model.acceptTimezoneChange(
             TimezoneChangePrompt(acknowledgedTimezone: old, deviceTimezone: device)
@@ -525,7 +528,7 @@ extension SignOutAndPreferencesTests {
         #expect(model.timezonePrompt == nil)
     }
 
-    @Test("a check that finishes after sign-out writes nothing")
+    @Test("a check that finishes after sign-out writes nothing", .timeLimit(.minutes(1)))
     func lateTimezoneGetAfterSignOutIsDiscarded() async throws {
         UserDefaults.sparkAppGroup.removeObject(forKey: "spark.timezone.rejectedPair")
         let device = TimeZone.autoupdatingCurrent.identifier
@@ -542,7 +545,8 @@ extension SignOutAndPreferencesTests {
         }
 
         let check = Task { await model.checkForTimezoneChange() }
-        await gate.waitUntilEntered()
+        let entered = await gate.waitUntilEntered()
+        #expect(entered)
 
         await model.signOut()
 
