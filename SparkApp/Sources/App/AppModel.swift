@@ -32,6 +32,25 @@ enum AppRoute: Hashable {
     case tag(name: String, type: String?)
 }
 
+/// A device timezone that differs from the one Spark uses, waiting for the
+/// user to say whether Spark should follow it (CRX-724).
+struct TimezoneChangePrompt: Identifiable, Equatable {
+    let acknowledgedTimezone: String
+    let deviceTimezone: String
+    var id: String {
+        TimezoneChangePolicy.rejectionKey(
+            acknowledgedTimezone: acknowledgedTimezone,
+            deviceTimezone: deviceTimezone
+        )
+    }
+}
+
+struct TimezoneUpdateError: Identifiable, Equatable {
+    let prompt: TimezoneChangePrompt
+    let message: String
+    let id = UUID()
+}
+
 @MainActor
 @Observable
 final class AppModel {
@@ -69,6 +88,13 @@ final class AppModel {
     var pendingDestination: CmdDestination?
     /// Query handed over by the Search Spark intent, applied by SearchView.
     var pendingSearchQuery: String?
+    var timezonePrompt: TimezoneChangePrompt?
+    var timezoneUpdateError: TimezoneUpdateError?
+    /// The timezone Spark uses: the latest acknowledgement, or the profile
+    /// fallback when there is none.
+    private(set) var timezoneState: CheckInTimezone?
+    /// Bumped after an acknowledgement so timezone-sensitive screens reload.
+    private(set) var timezoneRefreshRevision = 0
     private(set) var lastSyncAt: Date = .distantPast
     private(set) var profile: UserProfile? {
         didSet {
@@ -82,6 +108,14 @@ final class AppModel {
     private var foregroundIndexTask: Task<Void, Never>?
     private var isSigningOut = false
     private var deviceRegistrationTokenInFlight: String?
+    /// Bumped whenever a timezone result stops being trustworthy: an
+    /// acknowledgement starts or finishes, or the session ends. A request
+    /// applies its result only if the epoch is unchanged since it started.
+    private var timezoneEpoch = 0
+    /// The epoch of the check in flight, so a new session can start its own.
+    private var timezoneCheckEpoch: Int?
+    private var timezoneObserver: NSObjectProtocol?
+    private static let rejectedTimezonePairKey = "spark.timezone.rejectedPair"
     private let purgeDataStore: @MainActor (ModelContainer) throws -> Void
     private let purgeSpotlight: @MainActor () async throws -> Void
 
@@ -154,6 +188,15 @@ final class AppModel {
         if let cachedName = UserDefaults.sparkAppGroup.string(forKey: "spark.profile.name"), !cachedName.isEmpty {
             self.profile = UserProfile(id: "", name: cachedName, email: "")
         }
+        timezoneObserver = NotificationCenter.default.addObserver(
+            forName: .NSSystemTimeZoneDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.checkForTimezoneChange()
+            }
+        }
     }
 
     func bootstrap() async {
@@ -171,6 +214,7 @@ final class AppModel {
             consumePendingIntentRoute()
             await wireReverbHandler()
             await reverbConnect()
+            await checkForTimezoneChange()
         } else {
             session = .loggedOut
         }
@@ -361,12 +405,115 @@ final class AppModel {
         _ = try await apiClient.request(DevicesEndpoint.sendTestPush())
     }
 
+    // MARK: - Timezone acknowledgement (CRX-724)
+
+    /// Compares the device's IANA timezone with the one Spark uses and asks
+    /// the user when they differ, unless they already declined this exact pair.
+    /// `forcePrompt` ignores an earlier decline (Profile → Reconsider).
+    func checkForTimezoneChange(forcePrompt: Bool = false) async {
+        guard session == .loggedIn, !isSigningOut, timezoneCheckEpoch != timezoneEpoch else { return }
+        let epoch = timezoneEpoch
+        timezoneCheckEpoch = epoch
+        defer {
+            if timezoneCheckEpoch == epoch { timezoneCheckEpoch = nil }
+        }
+
+        do {
+            let state = try await apiClient.request(CheckInsEndpoint.timezone())
+            // An acknowledgement or sign-out happened while this was in flight.
+            guard epoch == timezoneEpoch else { return }
+            timezoneState = state
+            let deviceTimezone = TimeZone.autoupdatingCurrent.identifier
+            let rejectedKey = forcePrompt
+                ? nil
+                : UserDefaults.sparkAppGroup.string(forKey: Self.rejectedTimezonePairKey)
+
+            if TimezoneChangePolicy.shouldPrompt(
+                acknowledgedTimezone: state.timezone,
+                deviceTimezone: deviceTimezone,
+                rejectedKey: rejectedKey
+            ) {
+                timezonePrompt = TimezoneChangePrompt(
+                    acknowledgedTimezone: state.timezone,
+                    deviceTimezone: deviceTimezone
+                )
+            } else {
+                timezonePrompt = nil
+            }
+        } catch is CancellationError {
+        } catch APIError.transport(let underlying)
+            where (underlying as? URLError)?.code == .cancelled {
+        } catch {
+            SparkObservability.captureHandled(error)
+        }
+    }
+
+    func rejectTimezoneChange(_ prompt: TimezoneChangePrompt) {
+        UserDefaults.sparkAppGroup.set(prompt.id, forKey: Self.rejectedTimezonePairKey)
+        timezonePrompt = nil
+    }
+
+    /// Records the device timezone as Spark's timezone, then refreshes the
+    /// screens and widgets that depend on it. Keeps the server's answer rather
+    /// than assuming the POST did what was asked.
+    func acceptTimezoneChange(_ prompt: TimezoneChangePrompt) async {
+        timezonePrompt = nil
+        timezoneUpdateError = nil
+        // Checks that started before this are now stale.
+        timezoneEpoch += 1
+        let epoch = timezoneEpoch
+
+        do {
+            let state = try await apiClient.request(
+                CheckInsEndpoint.setTimezone(
+                    prompt.deviceTimezone,
+                    previous: prompt.acknowledgedTimezone,
+                    deviceID: UserDefaults.sparkAppGroup.string(forKey: "spark.apnsDeviceId")
+                )
+            )
+            // The session ended while the request was in flight.
+            guard epoch == timezoneEpoch else { return }
+            timezoneState = state
+            // Checks begun while the POST was in flight carry the old state,
+            // so drop their prompt and re-evaluate against the device now:
+            // the device may have changed again while the POST was pending.
+            timezoneEpoch += 1
+            let deviceTimezone = TimeZone.autoupdatingCurrent.identifier
+            timezonePrompt = TimezoneChangePolicy.shouldPrompt(
+                acknowledgedTimezone: state.timezone,
+                deviceTimezone: deviceTimezone,
+                rejectedKey: nil
+            ) ? TimezoneChangePrompt(
+                acknowledgedTimezone: state.timezone,
+                deviceTimezone: deviceTimezone
+            ) : nil
+            UserDefaults.sparkAppGroup.removeObject(forKey: Self.rejectedTimezonePairKey)
+            await etagCache.clearAll()
+            timezoneRefreshRevision += 1
+            WidgetCenter.shared.reloadAllTimelines()
+        } catch {
+            SparkObservability.captureHandled(error)
+            guard epoch == timezoneEpoch else { return }
+            timezoneEpoch += 1
+            timezoneUpdateError = TimezoneUpdateError(
+                prompt: prompt,
+                message: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            )
+        }
+    }
+
+    func reconsiderTimezoneChange() async {
+        UserDefaults.sparkAppGroup.removeObject(forKey: Self.rejectedTimezonePairKey)
+        await checkForTimezoneChange(forcePrompt: true)
+    }
+
     func signIn(anchor: ASPresentationAnchorHandle) async {
         do {
             try await authService.signIn(presentationAnchor: anchor.value)
             session = .loggedIn
             await fetchAndCacheUserId()
             await registerDevice()
+            await checkForTimezoneChange()
             lastError = nil
         } catch AuthenticationError.cancelled {
             lastError = nil
@@ -501,6 +648,11 @@ final class AppModel {
         #endif
         profile = nil
         pendingRoute = nil
+        timezoneEpoch += 1
+        timezoneState = nil
+        timezonePrompt = nil
+        timezoneUpdateError = nil
+        UserDefaults.sparkAppGroup.removeObject(forKey: Self.rejectedTimezonePairKey)
 
         await endAllLiveActivities()
         await reverbDisconnect()
