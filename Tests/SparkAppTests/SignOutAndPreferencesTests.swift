@@ -451,14 +451,14 @@ extension SignOutAndPreferencesTests {
     /// Holds a response back until the test lets it go, and tells the test
     /// when the request has arrived.
     private actor TimezoneGate {
-        private var release: CheckedContinuation<Void, Never>?
+        private var releases: [CheckedContinuation<Void, Never>] = []
         private var hasEntered = false
         private var isOpen = false
 
         func hold() async {
             hasEntered = true
             if isOpen { return }
-            await withCheckedContinuation { release = $0 }
+            await withCheckedContinuation { releases.append($0) }
         }
 
         /// Polls instead of suspending, so a request that never arrives fails
@@ -473,8 +473,8 @@ extension SignOutAndPreferencesTests {
 
         func open() {
             isOpen = true
-            release?.resume()
-            release = nil
+            releases.forEach { $0.resume() }
+            releases.removeAll()
         }
     }
 
@@ -505,7 +505,7 @@ extension SignOutAndPreferencesTests {
         let model = try await makeSignedInModel()
 
         await AppStubURLProtocol.set(host: Self.host) { request in
-            if request.httpMethod == "GET" {
+            if request.httpMethod == "GET", request.url?.path.hasSuffix("/check-ins/timezone") == true {
                 await gate.hold()
                 return (Self.timezoneBody(old), 200, [:])
             }
@@ -537,7 +537,7 @@ extension SignOutAndPreferencesTests {
         let model = try await makeSignedInModel()
 
         await AppStubURLProtocol.set(host: Self.host) { request in
-            if request.httpMethod == "GET" {
+            if request.httpMethod == "GET", request.url?.path.hasSuffix("/check-ins/timezone") == true {
                 await gate.hold()
                 return (Self.timezoneBody(old), 200, [:])
             }
