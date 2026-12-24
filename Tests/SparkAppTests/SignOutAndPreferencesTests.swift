@@ -448,6 +448,20 @@ private actor ResponseGate {
 // Timezone acknowledgement ordering (CRX-724). Lives in this suite so it is
 // serialised with the other tests that sign out and clear App Group defaults.
 extension SignOutAndPreferencesTests {
+    /// Holds the timezone GET until the test opens it. The handler polls with a
+    /// bound rather than suspending on a continuation, so a test that never
+    /// opens it still lets the request finish and cannot hang the run.
+    private actor TimezoneLatch {
+        private var isOpen = false
+        func open() { isOpen = true }
+        func waitUntilOpen() async {
+            for _ in 0..<400 {
+                if isOpen { return }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+        }
+    }
+
     nonisolated private static func timezoneBody(_ timezone: String) -> Data {
         Data(#"{"timezone":"\#(timezone)","source":"test"}"#.utf8)
     }
@@ -485,11 +499,12 @@ extension SignOutAndPreferencesTests {
         let device = TimeZone.autoupdatingCurrent.identifier
         let old = device == "Pacific/Auckland" ? "Europe/London" : "Pacific/Auckland"
         let model = try await makeSignedInModel()
+        let latch = TimezoneLatch()
 
         // The GET answers late, with the pre-acknowledgement timezone.
         await AppStubURLProtocol.set(host: Self.host) { request in
             if request.httpMethod == "GET", request.url?.path.hasSuffix("/check-ins/timezone") == true {
-                try? await Task.sleep(for: .seconds(1))
+                await latch.waitUntilOpen()
                 return (Self.timezoneBody(old), 200, [:])
             }
             return (Self.timezoneBody(device), 200, [:])
@@ -504,6 +519,7 @@ extension SignOutAndPreferencesTests {
         )
         #expect(model.timezoneState?.timezone == device)
 
+        await latch.open()
         await check.value
 
         #expect(model.timezoneState?.timezone == device)
@@ -516,10 +532,11 @@ extension SignOutAndPreferencesTests {
         let device = TimeZone.autoupdatingCurrent.identifier
         let old = device == "Pacific/Auckland" ? "Europe/London" : "Pacific/Auckland"
         let model = try await makeSignedInModel()
+        let latch = TimezoneLatch()
 
         await AppStubURLProtocol.set(host: Self.host) { request in
             if request.httpMethod == "GET", request.url?.path.hasSuffix("/check-ins/timezone") == true {
-                try? await Task.sleep(for: .seconds(1))
+                await latch.waitUntilOpen()
                 return (Self.timezoneBody(old), 200, [:])
             }
             return (Data(), 204, [:])
@@ -531,6 +548,7 @@ extension SignOutAndPreferencesTests {
 
         await model.signOut()
 
+        await latch.open()
         await check.value
 
         #expect(model.timezoneState == nil)
